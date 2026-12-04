@@ -41,7 +41,13 @@ async def play_music(conn: "ConnectionHandler", song_name: str):
         music_intent = (
             f"播放音乐 {song_name}" if song_name != "random" else "随机播放音乐"
         )
-        await handle_music_command(conn, music_intent)
+        found = await handle_music_command(conn, music_intent)
+        if not found:
+            return ActionResponse(
+                action=Action.RESPONSE,
+                result=f"本地曲库没有《{song_name}》",
+                response=f"本地曲库没有《{song_name}》，请换一首。",
+            )
         return ActionResponse(
             action=Action.RECORD, result="指令已接收", response="正在为您播放音乐"
         )
@@ -140,12 +146,13 @@ async def handle_music_command(conn: "ConnectionHandler", text):
             MUSIC_CACHE["scan_time"] = time.time()
 
         potential_song = _extract_song_name(clean_text)
-        if potential_song:
+        if potential_song and potential_song != "random":
             best_match = _find_best_match(potential_song, MUSIC_CACHE["music_files"])
             if best_match:
                 conn.logger.bind(tag=TAG).info(f"找到最匹配的歌曲: {best_match}")
                 await play_local_music(conn, specific_file=best_match)
                 return True
+            return False
     # 检查是否是通用播放音乐命令
     await play_local_music(conn)
     return True
