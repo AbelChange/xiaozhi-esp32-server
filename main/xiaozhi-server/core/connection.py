@@ -49,7 +49,8 @@ from core.utils import textUtils
 
 TAG = __name__
 
-auto_import_modules("plugins_func.functions")
+if os.environ.get("AIPET_DISABLE_PLUGINS") != "1":
+    auto_import_modules("plugins_func.functions")
 
 
 class TTSException(RuntimeError):
