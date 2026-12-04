@@ -4,7 +4,10 @@ import time
 import random
 import difflib
 import traceback
+import tempfile
+import json
 from pathlib import Path
+import httpx
 from core.providers.tts.dto.dto import TTSMessageDTO, SentenceType, ContentType
 from plugins_func.register import register_function, ToolType, ActionResponse, Action
 from typing import TYPE_CHECKING
@@ -45,8 +48,8 @@ async def play_music(conn: "ConnectionHandler", song_name: str):
         if not found:
             return ActionResponse(
                 action=Action.RESPONSE,
-                result=f"本地曲库没有《{song_name}》",
-                response=f"本地曲库没有《{song_name}》，请换一首。",
+                result=f"没有找到可播放的《{song_name}》",
+                response=f"没有找到可播放的《{song_name}》，请换一首。",
             )
         return ActionResponse(
             action=Action.RECORD, result="指令已接收", response="正在为您播放音乐"
@@ -116,10 +119,12 @@ def initialize_music_handler(conn: "ConnectionHandler"):
             MUSIC_CACHE["refresh_time"] = MUSIC_CACHE["music_config"].get(
                 "refresh_time", 60
             )
+            MUSIC_CACHE["online_api"] = MUSIC_CACHE["music_config"].get("online_api", "")
         else:
             MUSIC_CACHE["music_dir"] = os.path.abspath("./music")
             MUSIC_CACHE["music_ext"] = (".mp3", ".wav", ".p3")
             MUSIC_CACHE["refresh_time"] = 60
+            MUSIC_CACHE["online_api"] = ""
         # 获取音乐文件列表
         MUSIC_CACHE["music_files"], MUSIC_CACHE["music_file_names"] = get_music_files(
             MUSIC_CACHE["music_dir"], MUSIC_CACHE["music_ext"]
@@ -136,7 +141,8 @@ async def handle_music_command(conn: "ConnectionHandler", text):
     clean_text = re.sub(r"[^\w\s]", "", text).strip()
     conn.logger.bind(tag=TAG).debug(f"检查是否是音乐命令: {clean_text}")
 
-    # 尝试匹配具体歌名
+    potential_song = _extract_song_name(clean_text)
+    # 指定歌曲先查本地，再查同机在线音乐服务。
     if os.path.exists(MUSIC_CACHE["music_dir"]):
         if time.time() - MUSIC_CACHE["scan_time"] > MUSIC_CACHE["refresh_time"]:
             # 刷新音乐文件列表
@@ -145,17 +151,73 @@ async def handle_music_command(conn: "ConnectionHandler", text):
             )
             MUSIC_CACHE["scan_time"] = time.time()
 
-        potential_song = _extract_song_name(clean_text)
         if potential_song and potential_song != "random":
             best_match = _find_best_match(potential_song, MUSIC_CACHE["music_files"])
             if best_match:
                 conn.logger.bind(tag=TAG).info(f"找到最匹配的歌曲: {best_match}")
                 await play_local_music(conn, specific_file=best_match)
                 return True
-            return False
+    if potential_song and potential_song != "random":
+        return await play_online_music(conn, potential_song)
     # 检查是否是通用播放音乐命令
-    await play_local_music(conn)
-    return True
+    return await play_local_music(conn)
+
+
+async def play_online_music(conn: "ConnectionHandler", song_name: str) -> bool:
+    """Fetch a requested song through the loopback API into a disposable playback file."""
+    api = MUSIC_CACHE.get("online_api", "").rstrip("/")
+    if not api:
+        return False
+    temp_path = None
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20, connect=3), trust_env=False) as client:
+            search = await client.get(
+                f"{api}/api/v1/music/search",
+                params={"q": song_name, "type": "song", "sources": "netease"},
+            )
+            search.raise_for_status()
+            payload = search.json()
+            songs = (payload.get("data") or {}).get("songs") or []
+            if payload.get("code") != 200 or not songs:
+                return False
+            song = next((s for s in songs if s.get("name") == song_name), songs[0])
+            if not song.get("id") or song.get("source") != "netease":
+                return False
+            params = {"id": song["id"], "source": "netease", "name": song.get("name", ""),
+                      "artist": song.get("artist", ""), "quality": "low"}
+            if song.get("extra"):
+                params["extra"] = json.dumps(song["extra"], ensure_ascii=False)
+            extension = str(song.get("ext", "mp3")).lower().lstrip(".")
+            if extension not in {"mp3", "m4a", "aac", "ogg", "wav", "flac"}:
+                extension = "mp3"
+            output_dir = Path(conn.tts.output_file)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=output_dir, prefix="aipet-online-", suffix=f".{extension}", delete=False) as output:
+                temp_path = output.name
+            total = 0
+            async with client.stream("GET", f"{api}/api/v1/music/stream", params=params) as stream:
+                stream.raise_for_status()
+                if stream.headers.get("content-type", "").startswith(("text/", "application/json")):
+                    return False
+                with open(temp_path, "wb") as output:
+                    async for chunk in stream.aiter_bytes(65536):
+                        total += len(chunk)
+                        if total > 30 * 1024 * 1024:
+                            raise ValueError("online song exceeds 30 MB")
+                        output.write(chunk)
+            if total < 4096:
+                return False
+        # The TTS provider only deletes files whose path begins with output_file.
+        playback_path = str(Path(conn.tts.output_file) / Path(temp_path).name)
+        enqueue_music_file(conn, playback_path, song.get("name") or song_name)
+        temp_path = None  # The TTS file queue removes files under its output directory.
+        return True
+    except (httpx.HTTPError, ValueError, OSError) as exc:
+        conn.logger.bind(tag=TAG).warning(f"在线歌曲不可用: {exc}")
+        return False
+    finally:
+        if temp_path:
+            Path(temp_path).unlink(missing_ok=True)
 
 
 def _get_random_play_prompt(song_name):
@@ -183,7 +245,7 @@ async def play_local_music(conn: "ConnectionHandler", specific_file=None):
             conn.logger.bind(tag=TAG).error(
                 f"音乐目录不存在: " + MUSIC_CACHE["music_dir"]
             )
-            return
+            return False
 
         # 确保路径正确性
         if specific_file:
@@ -192,50 +254,54 @@ async def play_local_music(conn: "ConnectionHandler", specific_file=None):
         else:
             if not MUSIC_CACHE["music_files"]:
                 conn.logger.bind(tag=TAG).error("未找到MP3音乐文件")
-                return
+                return False
             selected_music = random.choice(MUSIC_CACHE["music_files"])
             music_path = os.path.join(MUSIC_CACHE["music_dir"], selected_music)
 
         if not os.path.exists(music_path):
             conn.logger.bind(tag=TAG).error(f"选定的音乐文件不存在: {music_path}")
-            return
-        text = _get_random_play_prompt(selected_music)
-        conn.tts.store_tts_text(conn.sentence_id, text)
-        # conn.dialogue.put(Message(role="assistant", content=text))
-
-        if conn.intent_type == "intent_llm":
-            conn.tts.tts_text_queue.put(
-                TTSMessageDTO(
-                    sentence_id=conn.sentence_id,
-                    sentence_type=SentenceType.FIRST,
-                    content_type=ContentType.ACTION,
-                )
-            )
-        conn.tts.tts_text_queue.put(
-            TTSMessageDTO(
-                sentence_id=conn.sentence_id,
-                sentence_type=SentenceType.MIDDLE,
-                content_type=ContentType.TEXT,
-                content_detail=text,
-            )
-        )
-        conn.tts.tts_text_queue.put(
-            TTSMessageDTO(
-                sentence_id=conn.sentence_id,
-                sentence_type=SentenceType.MIDDLE,
-                content_type=ContentType.FILE,
-                content_file=music_path,
-            )
-        )
-        if conn.intent_type == "intent_llm":
-            conn.tts.tts_text_queue.put(
-                TTSMessageDTO(
-                    sentence_id=conn.sentence_id,
-                    sentence_type=SentenceType.LAST,
-                    content_type=ContentType.ACTION,
-                )
-            )
-
+            return False
+        enqueue_music_file(conn, music_path, selected_music)
+        return True
     except Exception as e:
         conn.logger.bind(tag=TAG).error(f"播放音乐失败: {str(e)}")
         conn.logger.bind(tag=TAG).error(f"详细错误: {traceback.format_exc()}")
+        return False
+
+
+def enqueue_music_file(conn: "ConnectionHandler", music_path: str, song_name: str):
+    text = _get_random_play_prompt(song_name)
+    conn.tts.store_tts_text(conn.sentence_id, text)
+
+    if conn.intent_type == "intent_llm":
+        conn.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=conn.sentence_id,
+                sentence_type=SentenceType.FIRST,
+                content_type=ContentType.ACTION,
+            )
+        )
+    conn.tts.tts_text_queue.put(
+        TTSMessageDTO(
+            sentence_id=conn.sentence_id,
+            sentence_type=SentenceType.MIDDLE,
+            content_type=ContentType.TEXT,
+            content_detail=text,
+        )
+    )
+    conn.tts.tts_text_queue.put(
+        TTSMessageDTO(
+            sentence_id=conn.sentence_id,
+            sentence_type=SentenceType.MIDDLE,
+            content_type=ContentType.FILE,
+            content_file=music_path,
+        )
+    )
+    if conn.intent_type == "intent_llm":
+        conn.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=conn.sentence_id,
+                sentence_type=SentenceType.LAST,
+                content_type=ContentType.ACTION,
+            )
+        )
