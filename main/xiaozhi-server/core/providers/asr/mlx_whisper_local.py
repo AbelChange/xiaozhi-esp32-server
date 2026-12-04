@@ -1,6 +1,7 @@
 """Use the AIDeskPet Mac's cached MLX Whisper model for local ASR."""
 
 import asyncio
+import os
 import threading
 from typing import List, Optional, Tuple
 
@@ -18,6 +19,8 @@ class ASRProvider(ASRProviderBase):
         super().__init__()
         self.interface_type = InterfaceType.LOCAL
         self.delete_audio_file = delete_audio_file
+        self.output_dir = config.get("output_dir", "tmp/asr")
+        os.makedirs(self.output_dir, exist_ok=True)
 
     async def speech_to_text(
         self, opus_data: List[bytes], session_id: str, artifacts=None
